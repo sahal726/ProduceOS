@@ -271,3 +271,19 @@ export interface Settings {
   supabase_anon_key?: string;
   auto_backup_enabled?: boolean;
 }
+
+export interface ERPStoreData {
+  products: Product[];
+  farmers: Farmer[];
+  parties: Party[];
+  purchases: Purchase[];
+  sales: Sale[];
+  payments: Payment[];
+  expenses: Expense[];
+  expense_categories: ExpenseCategory[];
+  weight_losses: WeightLoss[];
+  stock_adjustments: StockAdjustment[];
+  daily_rates: DailyRate[];
+  settings: Settings;
+  last_used_product_id?: string;
+}

@@ -11,13 +11,25 @@ import {
   StockAdjustment,
   DailyRate,
   Settings,
+  ERPStoreData,
 } from '@/types';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase, isSupabaseConfigured, getSupabaseClient, isConfigured } from './supabase';
+import { getLocalDateString } from './calculations';
+import {
+  countDataRecords,
+  hasMeaningfulData,
+  parseBackupPayload,
+  saveVaultSnapshot,
+  setLastExportedAt,
+} from './failsafe-vault';
+
+export type { ERPStoreData } from '@/types';
 
 const STORAGE_KEY = 'produce_os_live_data_v1';
 const DELETED_IDS_KEY = 'produce_os_deleted_ids_v1';
 const AUTH_KEY = 'shop_erp_auth_pin_unlocked';
+const LAST_CLOUD_BACKUP_DATE_KEY = 'produce_os_last_cloud_backup_date_v1';
 
 export const INITIAL_PRODUCTS: Product[] = [
   { id: 'prod-coconut', name: 'Coconut', is_active: true, min_stock_alert_kg: 500, created_at: '2026-11-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z' },
@@ -58,20 +70,10 @@ export const INITIAL_SETTINGS: Settings = {
   auto_backup_enabled: true,
 };
 
-export interface ERPStoreData {
-  products: Product[];
-  farmers: Farmer[];
-  parties: Party[];
-  purchases: Purchase[];
-  sales: Sale[];
-  payments: Payment[];
-  expenses: Expense[];
-  expense_categories: ExpenseCategory[];
-  weight_losses: WeightLoss[];
-  stock_adjustments: StockAdjustment[];
-  daily_rates: DailyRate[];
-  settings: Settings;
-  last_used_product_id?: string;
+export interface CloudBackupSnapshot {
+  id: string;
+  updated_at: string;
+  data: ERPStoreData;
 }
 
 export function getDefaultStoreData(): ERPStoreData {
@@ -190,11 +192,29 @@ class ERPDataStore {
   private lastSyncError: string | null = null;
   private realtimeChannel: RealtimeChannel | null = null;
   private hasPendingSync: boolean = false;
+  private lastKnownTransactionCount: number = 0;
+  private explicitWipeInProgress: boolean = false;
 
   constructor() {
     this.deletedIds = this.loadDeletedIds();
     this.data = this.loadFromStorage();
+    this.lastKnownTransactionCount = countDataRecords(this.data).totalTransactions;
+
     if (typeof window !== 'undefined') {
+      // Initial safety snapshot in IndexedDB if local data exists
+      if (hasMeaningfulData(this.data)) {
+        setTimeout(() => {
+          saveVaultSnapshot(this.data, 'auto', 'Startup Auto-Snapshot');
+        }, 1200);
+      }
+
+      // Auto-snapshot in IndexedDB every 5 minutes when data changes
+      setInterval(() => {
+        if (typeof document !== 'undefined' && !document.hidden && hasMeaningfulData(this.data)) {
+          saveVaultSnapshot(this.data, 'auto');
+        }
+      }, 5 * 60 * 1000);
+
       // Background initial sync
       setTimeout(() => {
         this.initCloudSync();
@@ -364,8 +384,14 @@ class ERPDataStore {
           this.hasPendingSync || hadLocalOnlyPurchases || hadLocalOnlySales || hadLocalOnlyPayments;
 
         this.data = merged;
+        const mergedTxCount = countDataRecords(this.data).totalTransactions;
+        this.lastKnownTransactionCount = Math.max(this.lastKnownTransactionCount, mergedTxCount);
+
         if (typeof window !== 'undefined') {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(this.data));
+          if (hasMeaningfulData(this.data)) {
+            saveVaultSnapshot(this.data, 'auto');
+          }
         }
         this.lastSyncError = null;
         this.setSyncStatus('synced');
@@ -390,21 +416,31 @@ class ERPDataStore {
     }
   }
 
-  public async pushToCloud(): Promise<boolean> {
+  public async pushToCloud(forceDailyCloudBackup = false): Promise<boolean> {
     const client = getSupabaseClient();
     if (!client) {
       this.setSyncStatus('unconfigured');
       this.lastSyncError = 'Supabase credentials not configured';
       return false;
     }
+
+    const currentTxCount = countDataRecords(this.data).totalTransactions;
+    if (!this.explicitWipeInProgress && this.lastKnownTransactionCount > 0 && currentTxCount === 0) {
+      console.warn('Anti-wipe guard blocked pushing empty state over existing cloud data');
+      this.lastSyncError = 'Anti-wipe guard: prevented overwriting cloud data with empty state';
+      this.setSyncStatus('error');
+      return false;
+    }
+
     try {
       this.setSyncStatus('syncing');
+      const nowIso = new Date().toISOString();
       const { error } = await client
         .from('erp_store')
         .upsert({
           id: 'shop_main',
           data: this.data,
-          updated_at: new Date().toISOString(),
+          updated_at: nowIso,
         });
 
       if (error) {
@@ -420,10 +456,36 @@ class ERPDataStore {
         return false;
       }
 
+      this.lastKnownTransactionCount = Math.max(this.lastKnownTransactionCount, currentTxCount);
       this.hasPendingSync = false;
       this.lastSyncError = null;
       this.setSyncStatus('synced');
       this.initRealtimeSync();
+
+      // Daily rolling cloud snapshot in erp_store (`backup_YYYY-MM-DD`) so a bad overwrite can be undone
+      if (typeof window !== 'undefined' && hasMeaningfulData(this.data)) {
+        const todayStr = getLocalDateString();
+        const lastCloudBackupDate = localStorage.getItem(LAST_CLOUD_BACKUP_DATE_KEY);
+        if (forceDailyCloudBackup || lastCloudBackupDate !== todayStr) {
+          client
+            .from('erp_store')
+            .upsert({
+              id: `backup_${todayStr}`,
+              data: this.data,
+              updated_at: nowIso,
+            })
+            .then(({ error: bErr }) => {
+              if (!bErr) {
+                try {
+                  localStorage.setItem(LAST_CLOUD_BACKUP_DATE_KEY, todayStr);
+                } catch {
+                  // ignore
+                }
+              }
+            });
+        }
+      }
+
       return true;
     } catch (err: unknown) {
       console.error('Failed to push to Supabase', err);
@@ -786,22 +848,117 @@ class ERPDataStore {
     }));
   }
 
-  // --- Export & Reset ---
+  // --- Export, Fail-Safe Restore & Reset ---
   public exportDataJSON(): string {
+    setLastExportedAt();
     return JSON.stringify(this.data, null, 2);
   }
 
-  public importDataJSON(jsonStr: string): boolean {
-    try {
-      const parsed = JSON.parse(jsonStr);
-      if (parsed.products && parsed.settings) {
-        this.updateData(() => parsed);
-        return true;
-      }
-    } catch (e) {
-      console.error('Import failed', e);
+  public async restoreFromSnapshot(snapshotData: ERPStoreData): Promise<boolean> {
+    if (!snapshotData || !snapshotData.settings || !Array.isArray(snapshotData.products)) {
+      return false;
     }
-    return false;
+
+    // Save current state first so even a restore can be undone
+    if (hasMeaningfulData(this.data)) {
+      await saveVaultSnapshot(this.data, 'pre-restore', 'Before Restore');
+    }
+
+    const normalized: ERPStoreData = {
+      ...getDefaultStoreData(),
+      ...snapshotData,
+      products:
+        snapshotData.products && snapshotData.products.length > 0
+          ? snapshotData.products
+          : INITIAL_PRODUCTS,
+      expense_categories:
+        snapshotData.expense_categories && snapshotData.expense_categories.length > 0
+          ? snapshotData.expense_categories
+          : INITIAL_EXPENSE_CATEGORIES,
+      settings: {
+        ...INITIAL_SETTINGS,
+        ...(snapshotData.settings || {}),
+      },
+    };
+
+    // Un-mark deleted IDs for items explicitly restored from this snapshot
+    const restoredIds = [
+      ...(normalized.farmers || []),
+      ...(normalized.parties || []),
+      ...(normalized.purchases || []),
+      ...(normalized.sales || []),
+      ...(normalized.payments || []),
+      ...(normalized.expenses || []),
+      ...(normalized.weight_losses || []),
+      ...(normalized.stock_adjustments || []),
+    ].map((item) => item.id);
+    for (const id of restoredIds) {
+      this.deletedIds.delete(id);
+    }
+    this.saveDeletedIds();
+
+    this.lastKnownTransactionCount = countDataRecords(normalized).totalTransactions;
+    this.data = normalized;
+    this.hasPendingSync = true;
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.data));
+    }
+    this.notifyListeners();
+
+    if (isConfigured()) {
+      await this.pushToCloud(true);
+    }
+    return true;
+  }
+
+  public async createCloudBackupSnapshot(): Promise<boolean> {
+    await saveVaultSnapshot(this.data, 'manual', 'Manual Fail-Safe Vault');
+    if (isConfigured()) {
+      return await this.pushToCloud(true);
+    }
+    return true;
+  }
+
+  public async listCloudBackupSnapshots(): Promise<CloudBackupSnapshot[]> {
+    const client = getSupabaseClient();
+    if (!client) return [];
+    try {
+      const { data, error } = await client
+        .from('erp_store')
+        .select('id, data, updated_at')
+        .like('id', 'backup_%')
+        .order('updated_at', { ascending: false })
+        .limit(15);
+
+      if (error || !data) return [];
+      return (data as { id: string; data: ERPStoreData; updated_at: string }[]).filter(
+        (row) => row.data && typeof row.data === 'object' && Array.isArray(row.data.products)
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  public importDataJSON(jsonStr: string): boolean {
+    const parsed = parseBackupPayload(jsonStr);
+    if (!parsed) return false;
+
+    if (hasMeaningfulData(this.data)) {
+      saveVaultSnapshot(this.data, 'pre-restore', 'Before JSON Import');
+    }
+
+    const normalized: ERPStoreData = {
+      ...getDefaultStoreData(),
+      ...parsed,
+      products: parsed.products.length > 0 ? parsed.products : INITIAL_PRODUCTS,
+      expense_categories:
+        parsed.expense_categories && parsed.expense_categories.length > 0
+          ? parsed.expense_categories
+          : INITIAL_EXPENSE_CATEGORIES,
+    };
+    this.lastKnownTransactionCount = countDataRecords(normalized).totalTransactions;
+    this.updateData(() => normalized);
+    return true;
   }
 
   public resetToDemo(): void {
@@ -810,17 +967,26 @@ class ERPDataStore {
   }
 
   public async clearAllForLiveTesting(): Promise<boolean> {
-    const clean = getDefaultStoreData();
-    this.data = clean;
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
-      localStorage.removeItem('shop_erp_data_v1');
+    if (hasMeaningfulData(this.data)) {
+      await saveVaultSnapshot(this.data, 'pre-restore', 'Safety Backup Before Wipe');
     }
-    this.notifyListeners();
-    if (isConfigured()) {
-      return await this.pushToCloud();
+    this.explicitWipeInProgress = true;
+    try {
+      const clean = getDefaultStoreData();
+      this.data = clean;
+      this.lastKnownTransactionCount = 0;
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+        localStorage.removeItem('shop_erp_data_v1');
+      }
+      this.notifyListeners();
+      if (isConfigured()) {
+        return await this.pushToCloud();
+      }
+      return true;
+    } finally {
+      this.explicitWipeInProgress = false;
     }
-    return true;
   }
 }
 

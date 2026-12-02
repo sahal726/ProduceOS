@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useStore } from '@/lib/use-store';
 import {
   computeTotalCurrentFunds,
@@ -30,8 +30,12 @@ import {
   Cloud,
   CloudOff,
   CloudCheck,
+  ShieldCheck,
+  Download,
 } from 'lucide-react';
 import { Modal } from '@/components/Modal';
+import { FailSafeVaultModal } from '@/components/FailSafeVaultModal';
+import { getLastExportedAt, listVaultSnapshots } from '@/lib/failsafe-vault';
 import { PaymentMode } from '@/types';
 
 interface DashboardViewProps {
@@ -144,6 +148,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigateTab, onO
   }
   const [editingPayment, setEditingPayment] = useState<EditPaymentState | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
+  const [isVaultOpen, setIsVaultOpen] = useState<boolean>(false);
+  const [vaultSnapshotCount, setVaultSnapshotCount] = useState<number>(0);
+  const [backedUpToday, setBackedUpToday] = useState<boolean>(false);
+
+  const refreshVaultSummary = async () => {
+    const snaps = await listVaultSnapshots();
+    setVaultSnapshotCount(snaps.length);
+    const lastExp = getLastExportedAt();
+    if (lastExp) {
+      setBackedUpToday(getLocalDateString(new Date(lastExp)) === todayStr);
+    } else {
+      setBackedUpToday(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshVaultSummary();
+  }, [purchases.length, sales.length, payments.length]);
 
   const handleSaveEditPayment = (e: React.FormEvent) => {
     e.preventDefault();
@@ -387,6 +409,50 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigateTab, onO
           </button>
         </div>
       </div>
+
+      {/* FAIL-SAFE DATA VAULT BUTTON */}
+      <button
+        type="button"
+        onClick={() => setIsVaultOpen(true)}
+        className={`w-full text-left rounded-2xl p-3.5 border shadow-2xs transition-all active:scale-99 flex items-center justify-between gap-3 ${
+          backedUpToday
+            ? 'bg-emerald-50/80 hover:bg-emerald-50 border-emerald-200'
+            : 'bg-white hover:bg-slate-50 border-slate-200'
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div
+            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              backedUpToday ? 'bg-emerald-600 text-white' : 'bg-amber-100 text-amber-800'
+            }`}
+          >
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-xs font-extrabold text-slate-900">Fail-Safe Data Vault</span>
+              {backedUpToday ? (
+                <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                  Backed Up Today
+                </span>
+              ) : (
+                <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                  Backup Recommended
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-slate-500 truncate mt-0.5">
+              {vaultSnapshotCount > 0
+                ? `${vaultSnapshotCount} local restore points • Tap to download or restore`
+                : 'Download 1-tap backup, WhatsApp share & recovery vault'}
+            </div>
+          </div>
+        </div>
+        <span className="shrink-0 px-2.5 py-1.5 rounded-xl bg-slate-900 text-white text-[11px] font-bold flex items-center gap-1 shadow-2xs">
+          <Download className="w-3.5 h-3.5" />
+          <span>Backup</span>
+        </span>
+      </button>
 
       {/* TODAY'S PERFORMANCE CARD */}
       <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
@@ -1037,6 +1103,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigateTab, onO
           </form>
         )}
       </Modal>
+
+      {/* FAIL-SAFE DATA VAULT MODAL */}
+      <FailSafeVaultModal
+        isOpen={isVaultOpen}
+        onClose={() => {
+          setIsVaultOpen(false);
+          refreshVaultSummary();
+        }}
+        onNotify={(msg) => {
+          setSuccessToast(msg);
+          setTimeout(() => setSuccessToast(null), 3500);
+          refreshVaultSummary();
+        }}
+      />
     </div>
   );
 };

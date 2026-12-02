@@ -14,6 +14,14 @@ import {
   getLocalDateString,
 } from './calculations';
 import { mergeEntityLists, mergeStoreData, getDefaultStoreData } from './data-store';
+import {
+  countDataRecords,
+  hasMeaningfulData,
+  isSuspiciousWipe,
+  createBackupFilePayload,
+  parseBackupPayload,
+  computeDataFingerprint,
+} from './failsafe-vault';
 import { Farmer, Party, Purchase, Sale, Payment, Expense, WeightLoss, Settings } from '@/types';
 
 describe('Unit Conversions & Formats', () => {
@@ -867,4 +875,77 @@ describe('Cloud Sync & Persistence Engine (Prevent Data Loss)', () => {
     expect(stockInfo.totalLossKg).toBe(0);
   });
 });
+
+describe('Fail-Safe Data Vault & Anti-Wipe Guard', () => {
+  it('detects accidental wipe when existing data is replaced with empty store', () => {
+    const emptyStore = getDefaultStoreData();
+    const activeStore = {
+      ...emptyStore,
+      purchases: [
+        {
+          id: 'pur-1',
+          date: '2026-12-02',
+          created_at: '2026-12-02T10:00:00Z',
+          farmer_id: 'f-1',
+          farmer_name: 'Rajan',
+          total_amount: 1200,
+          paid_amount: 1200,
+          payment_mode: 'cash' as const,
+          balance_payable: 0,
+          items: [],
+        },
+      ],
+    };
+
+    expect(hasMeaningfulData(activeStore)).toBe(true);
+    expect(hasMeaningfulData(emptyStore)).toBe(false);
+    expect(isSuspiciousWipe(activeStore, emptyStore)).toBe(true);
+    expect(isSuspiciousWipe(emptyStore, activeStore)).toBe(false);
+    expect(isSuspiciousWipe(activeStore, activeStore)).toBe(false);
+  });
+
+  it('creates and parses fail-safe backup payload cleanly without losing records', () => {
+    const store = getDefaultStoreData();
+    store.farmers.push({
+      id: 'frm-1',
+      name: 'Umair Farmer',
+      opening_balance_payable: 0,
+      is_active: true,
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-01T00:00:00Z',
+    });
+
+    const { json, filename, counts } = createBackupFilePayload(store);
+    expect(filename).toMatch(/^produceos_backup_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}\.json$/);
+    expect(counts.farmers).toBe(1);
+
+    const parsed = parseBackupPayload(json);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.farmers.length).toBe(1);
+    expect(parsed?.farmers[0].name).toBe('Umair Farmer');
+    expect((parsed as unknown as Record<string, unknown>)?._backup_meta).toBeUndefined();
+    expect(countDataRecords(parsed!).farmers).toBe(1);
+  });
+
+  it('computes identical fingerprints for identical states and distinct fingerprints on changes', () => {
+    const storeA = getDefaultStoreData();
+    const storeB = getDefaultStoreData();
+    expect(computeDataFingerprint(storeA)).toBe(computeDataFingerprint(storeB));
+
+    storeB.purchases.push({
+      id: 'pur-99',
+      date: '2026-12-02',
+      created_at: '2026-12-02T11:00:00Z',
+      farmer_id: 'f-1',
+      farmer_name: 'Test',
+      total_amount: 530,
+      paid_amount: 530,
+      payment_mode: 'cash',
+      balance_payable: 0,
+      items: [],
+    });
+    expect(computeDataFingerprint(storeA)).not.toBe(computeDataFingerprint(storeB));
+  });
+});
+
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shop-erp-v3';
+const CACHE_NAME = 'shop-erp-v4';
 const ASSETS_TO_CACHE = [
   '/',
   '/manifest.json',

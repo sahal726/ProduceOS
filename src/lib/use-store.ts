@@ -33,6 +33,9 @@ export function useStore(): ERPStoreData & {
   updateSettings: typeof dataStore.updateSettings;
   exportDataJSON: typeof dataStore.exportDataJSON;
   importDataJSON: typeof dataStore.importDataJSON;
+  restoreFromSnapshot: typeof dataStore.restoreFromSnapshot;
+  createCloudBackupSnapshot: typeof dataStore.createCloudBackupSnapshot;
+  listCloudBackupSnapshots: typeof dataStore.listCloudBackupSnapshots;
   resetToDemo: typeof dataStore.resetToDemo;
   clearAllForLiveTesting: typeof dataStore.clearAllForLiveTesting;
 } {
@@ -82,6 +85,9 @@ export function useStore(): ERPStoreData & {
     updateSettings: dataStore.updateSettings.bind(dataStore),
     exportDataJSON: dataStore.exportDataJSON.bind(dataStore),
     importDataJSON: dataStore.importDataJSON.bind(dataStore),
+    restoreFromSnapshot: dataStore.restoreFromSnapshot.bind(dataStore),
+    createCloudBackupSnapshot: dataStore.createCloudBackupSnapshot.bind(dataStore),
+    listCloudBackupSnapshots: dataStore.listCloudBackupSnapshots.bind(dataStore),
     resetToDemo: dataStore.resetToDemo.bind(dataStore),
     clearAllForLiveTesting: dataStore.clearAllForLiveTesting.bind(dataStore),
   };
